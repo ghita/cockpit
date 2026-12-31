@@ -83,7 +83,7 @@ test("the options and fixes in the order they are drawn and 1–9 pick them, and
 
 // The dialog itself, its natives stubbed: one window-wide focus, a field told of its focus and blur, and keys handed to
 // Start.key as the root's on_key_down hands them.
-async function dialog(planFor) {
+async function dialog(planFor, browseFor = () => ({})) {
   const world = { focused: null, acts: [], dismissed: 0 };
   const focus = (target) => {
     const was = world.focused;
@@ -119,7 +119,7 @@ async function dialog(planFor) {
     herdr: { closeOverlay: () => world.dismissed++, openOverlay: () => {}, props: () => ({ overlay: "o1" }), shared: () => null },
     "./hub.js": {
       install: async () => ({ home: "/home/me" }),
-      fetchDetails: async (_n, { request }) => planFor(request),
+      fetchDetails: async (_n, { request, browse }) => browse ? browseFor(browse) : planFor(request),
       act: async (...a) => (world.acts.push(a), {}),
       subscribe: (_cx, _opts, onMessage) => ((world.push = (run) => onMessage({ view: "start", value: { run } }, cx)), { stop() {} }),
     },
@@ -134,7 +134,7 @@ async function dialog(planFor) {
     const m = new SourceTextModule(await readFile(new URL(file, mods), "utf8"), { context, identifier: file });
     loaded.set(file, m);
     await m.link(async (name) =>
-      name === "./startform.js" || name === "./picks.js" || name === "./mod.js"
+      name === "./repofolder.js" || name === "./startform.js" || name === "./picks.js" || name === "./mod.js"
         ? load(name.slice(2))
         : new SyntheticModule(Object.keys(imports[name]), function () {
             for (const [k, v] of Object.entries(imports[name])) this.setExport(k, v);
@@ -301,4 +301,24 @@ test("a second Start on a ticket whose driven session is open brings that sessio
   world.push({ state: "done", steps: [], made: { pane: "claude:1793611000000" } });
   world.push({ state: "done", steps: [], made: { pane: "claude:1793611000000" } });
   assert.deepEqual(world.read, [["claude:1793611000000"]], "read in the chat, once");
+});
+
+test("folder mode opens at the configured root on request and Escape keeps the chosen checkout", async () => {
+  const browsed = [];
+  const { s, key, cx, world } = await dialog(
+    (r) => ({ ...readyPlan(r), main: "/acme/group/api", selectedCheckout: "/acme/group/api", choices: { repoPicker: true } }),
+    (browse) => (browsed.push(browse), { path: "/acme/repos", checkout: false, folders: [] }),
+  );
+  await settle();
+  assert.equal(browsed.length, 0);
+  assert.equal(key("ctrl-r"), true);
+  await settle();
+  assert.equal(s.repoFolder.value.path, "/acme/repos");
+  s.start(cx);
+  assert.equal(world.acts.length, 0);
+  assert.equal(key("escape"), true);
+  assert.equal(world.dismissed, 0);
+  s.start(cx);
+  assert.equal(world.acts[0][2][0].checkout, "/acme/group/api");
+  assert.equal(world.acts[0][2][0].repoPicker, true);
 });

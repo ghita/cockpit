@@ -11,6 +11,7 @@ import { readInChat } from "./screens.js";
 import { tokens, TEXT, RADIUS, Icon, Spinner, Button, Kbd, TextField, Pills, AlertDialog, HubDown, alpha, AgentLogo } from "./ui.js";
 import { emptyState, requestOf, applyFix, edited, phase, resolved, stepMark, shortPath, choicesOf, agentOf, takesModel, accountsOf } from "./startform.js";
 import { startPicks, keptPicks } from "./picks.js";
+import { RepoFolder } from "./repofolder.js";
 import { MOD } from "./mod.js";
 
 const PLAN_AFTER_MS = 250;
@@ -36,6 +37,7 @@ export default class Start {
     this.s = emptyState(given.source ?? "", given.run || undefined);
     this.closed = false;
     this.plan = null;
+    this.repoFolder = new RepoFolder();
     this.checking = !given.run;
     this.asked = 0;
     this.run = null;
@@ -90,6 +92,7 @@ export default class Start {
 
   close() {
     this.closed = true;
+    this.repoFolder.close();
     this.sub?.stop();
   }
 
@@ -137,7 +140,7 @@ export default class Start {
       cx.spawn(async (cx) => {
         let plan;
         try {
-          plan = await hub.fetchDetails("start_work", { request: requestOf(this.s) });
+          plan = await hub.fetchDetails("start_work", { request: requestOf(this.s, { picker: true }) });
         } catch (e) {
           plan = { ok: false, error: String(e?.message ?? e), down: true, steps: [], blockers: [], notes: [] };
         }
@@ -145,6 +148,12 @@ export default class Start {
         // A lit option or fix stays lit on the same label; one the new plan dropped gives the source the keyboard back.
         const lit = this.cursor === null ? null : (choicesOf(this.plan)[this.cursor]?.label ?? null);
         this.plan = plan;
+        if (plan.choices?.repoPicker === false && this.s.checkout !== null) {
+          this.s = edited(this.s, "checkout", null);
+          this.repoFolder.close();
+          this.replan(cx, 0);
+          return;
+        }
         const still = lit === null ? -1 : choicesOf(plan).findIndex((c) => c.label === lit);
         this.cursor = still >= 0 ? still : null;
         if (lit !== null && still < 0) this.source.focus();
@@ -200,7 +209,7 @@ export default class Start {
 
   ready() {
     const at = this.at();
-    return !this.remote && (at === "ready" || at === "focus");
+    return !this.remote && !this.repoFolder.active && (at === "ready" || at === "focus");
   }
 
   /** Follows the run in the `start` view, and closes the dialog a moment after it is done. */
@@ -230,7 +239,7 @@ export default class Start {
     this.run = null;
     this.reply = null;
     this.follow(cx);
-    cx.spawn(async (cx) => this.call(cx, "work", [requestOf(this.s)]));
+    cx.spawn(async (cx) => this.call(cx, "work", [requestOf(this.s, { picker: true, selected: this.plan?.selectedCheckout })]));
     cx.notify();
   }
 
@@ -255,7 +264,7 @@ export default class Start {
     cx.spawn(async (cx) => {
       const r = await this.call(cx, "retry", [this.s.id]);
       // Never recorded, as when the hub could not be reached: the start runs again from the form's request.
-      if (r.error && /no such start/.test(r.error)) await this.call(cx, "work", [requestOf(this.s)]);
+      if (r.error && /no such start/.test(r.error)) await this.call(cx, "work", [requestOf(this.s, { picker: true, selected: this.plan?.selectedCheckout })]);
     });
     cx.notify();
   }
@@ -280,6 +289,11 @@ export default class Start {
 
   key(e, cx) {
     const k = e.keystroke;
+    if (this.repoFolder.active) {
+      if (k !== "escape") return false;
+      this.closeRepoFolder(cx);
+      return true;
+    }
     if (this.confirm) {
       if (k === "escape") this.confirm = null;
       else if (k === "enter") {
@@ -335,10 +349,17 @@ export default class Start {
     return false;
   }
 
+  closeRepoFolder(cx) {
+    this.repoFolder.close();
+    this.source.focus();
+    cx.notify();
+  }
+
   /** The next (or, by -1, the previous) choice of a row from the keyboard: ⌃R repo, ⌃T worktree, ⌃G agent, ⌃O mode. */
   turn(cx, key, by) {
     const p = this.plan ?? {};
     const c = p.choices ?? {};
+    if (key === "repo" && c.repoPicker) return this.repoFolder.open(cx);
     if (key === "here") return this.pick(cx, "here", !this.s.here);
     const agent = agentOf(p, this.s);
     const offered = startPicks(agent, this.s.model);
@@ -391,6 +412,12 @@ export default class Start {
     const agent = agentOf(p, this.s);
     const mode = this.s.mode ?? (p.mode || c.mode || "default");
     const repos = (c.repos ?? []).map((r) => [r, r]);
+    const repoField = c.repoPicker
+      ? h_flex().flex_1().min_w(0).gap(8).items_center()
+          .child(Button("start-browse-repo", { label: "Browse…", icon: "folder", variant: "outline", onClick: (_e, cx) => this.repoFolder.open(cx) }))
+          .child(div().flex_1().min_w(0).text_size(TEXT.sm).text_color(k.mutedFg).child(shortPath(this.s.checkout || p.main || "No folder selected", this.home)))
+          .when(Boolean(this.s.checkout || p.selectedCheckout), (e) => e.child(Button("start-clear-repo", { icon: "x", size: "icon-sm", variant: "ghost", tooltip: "Clear folder choice", onClick: (_e, cx) => this.set(cx, "checkout", "") })))
+      : repos.length ? Pills("start-repo", repos, repo, (v, cx) => this.pick(cx, "repo", v)) : div().text_size(TEXT.sm).text_color(k.dim).child("no checkout in the repos folder");
     const agents = (c.agents ?? []).map((a) => [a.id, h_flex().gap(6).items_center().child(AgentLogo(a.icon ?? "agent", { size: 13 })).child(a.installed ? a.name : `${a.name} (not installed)`)]);
     const modes = (agent?.modes ?? []).map((m) => [m.id, m.label]);
     const pr = p.kind === "pr";
@@ -401,7 +428,7 @@ export default class Start {
         .child(this.row("Source", TextField(this.source), k))
         .when(Boolean(what && this.s.source.trim()), (e) => e.child(h_flex().pl(82).gap(6).items_center().child(Icon(pr ? "git-pull-request" : "ticket", { size: 12, color: k.success })).child(div().truncate().text_size(TEXT.xs).text_color(k.mutedFg).child(what ?? ""))))
         .when((p.options ?? []).length > 0, (e) => e.child(div().pl(82).child(this.buttons("start-option", p.options ?? [], 0)))),
-      this.row("Repo", repos.length ? Pills("start-repo", repos, repo, (v, cx) => this.pick(cx, "repo", v)) : div().text_size(TEXT.sm).text_color(k.dim).child("no checkout in the repos folder"), k, "⌃R"),
+      this.row("Repo", repoField, k, "⌃R"),
       this.row("Worktree", Pills("start-where", [["new", "New worktree"], ["here", "In the checkout"]], this.s.here ? "here" : "new", (v, cx) => this.pick(cx, "here", v === "here")), k, "⌃T"),
     ];
     if (!this.s.here && !pr) {
@@ -537,6 +564,7 @@ export default class Start {
     const k = tokens();
     const p = this.plan;
     const started = this.started || Boolean(this.run);
+    const browsing = this.repoFolder.active;
     const name = p?.title || this.run?.title;
     const title = started && name ? `Start work · ${name}` : "Start work";
     return v_flex()
@@ -562,11 +590,15 @@ export default class Start {
           .gap(16)
           .child(v_flex().gap(4).child(div().truncate().text_size(TEXT.lg).font_semibold().text_color(k.foreground).child(title)).child(div().text_size(TEXT.sm).text_color(k.mutedFg).child("A prompt, a ticket or a PR becomes a worktree, a space and an agent.")))
           .when(Boolean(this.remote), (e) => e.child(div().p(12).rounded(RADIUS.md).bg(k.muted).text_size(TEXT.sm).text_color(k.mutedFg).child(`Start work runs on ${this.remote}'s own cockpit: this window only reads it. Start it from a window on ${this.remote}.`)))
-          .when(!this.remote && !started && p?.place !== "focus", (e) => e.child(this.fields(k)))
-          .when(!this.remote && !started && p?.place === "focus", (e) => e.child(this.row("Source", TextField(this.source), k)))
-          .when(!this.remote, (e) => e.child(div().h(1).bg(k.border)).child(this.planEl(k))),
+          .when(!browsing && !this.remote && !started && (p?.place !== "focus" || p?.choices?.repoPicker), (e) => e.child(this.fields(k)))
+          .when(!browsing && !this.remote && !started && p?.place === "focus" && !p?.choices?.repoPicker, (e) => e.child(this.row("Source", TextField(this.source), k)))
+          .when(browsing, (e) => e.child(this.repoFolder.render(k, (path, cx) => {
+            this.closeRepoFolder(cx);
+            this.set(cx, "checkout", path);
+          }, (cx) => this.closeRepoFolder(cx))))
+          .when(!browsing && !this.remote, (e) => e.child(div().h(1).bg(k.border)).child(this.planEl(k))),
       )
-      .child(div().px(20).py(14).border_t_1().border_color(k.border).child(this.footer(k)))
+      .when(!browsing, (e) => e.child(div().px(20).py(14).border_t_1().border_color(k.border).child(this.footer(k))))
       .when(Boolean(this.confirm), (e) =>
         e.child(
           (this.chips ? AlertDialog : this.quietConfirm.bind(this))("start-confirm", {

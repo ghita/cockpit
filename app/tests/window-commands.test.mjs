@@ -422,6 +422,7 @@ test("start:type fills Start work's prompt; ⏎ leaves it to a click on Start", 
   const st = Object.create(mod.Start.prototype);
   st.s = { id: "g1", source: "", repo: null, agent: null, mode: null, here: false, base: "", branch: "", model: "", extra: {} };
   Object.assign(st, { source: field(), plan: { ok: true, place: "new" }, checking: false, started: false, run: null, reply: null, confirm: null, remote: null, asked: 0, cursor: null, handle: focus(), sub: null, typedOutside: false });
+  st.repoFolder = { active: false };
   st.replan = () => {};
   st.follow = () => {};
   st.field = st.source;
@@ -693,6 +694,7 @@ const SHAPES = {
   "mode:*:*": ["mode:acceptEdits:0123", "act"], "pick:model:*": ["pick:model:haiku|claude%3A1", "act"], "pick:effort:*": ["pick:effort:high|claude%3A1", "act"],
   "pick:fast:on": ["pick:fast:on|claude%3A1", "act"], "pick:fast:off": ["pick:fast:off|claude%3A1", "act"], "pick:fast:*": ["pick:fast:on|claude%3A1", "act"], "attach:file": ["attach:file", "nav"], "attach:clipboard": ["attach:clipboard", "act"],
   "chatstart:agent:*": ["chatstart:agent:codex", "act"], "chatstart:here:here": ["chatstart:here:here", "act"], "chatstart:here:new": ["chatstart:here:new", "act"],
+  "chatstart:browse": ["chatstart:browse", "nav"], "chatstart:clear": ["chatstart:clear", "nav"],
   "chatstart:repo:*": ["chatstart:repo:web", "act"], "chatstart:*:*": ["chatstart:effort:high", "act"],
   "monitor:act:*:*": ["monitor:act:fix:iss-1", "act"], "monitor:window:*": ["monitor:window:iss-1", "nav"],
   "review:to:*|*": ["review:to:app:t3|/Users/me/code/api", "act"], "review:to:new|*": ["review:to:new|/Users/me/code/api", "act"],

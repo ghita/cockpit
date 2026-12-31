@@ -6,6 +6,7 @@ import { h_flex, v_flex } from "gpui-base";
 import * as hub from "./hub.js";
 import { TEXT, RADIUS, Icon, Spinner, Button, HubDown } from "./ui.js";
 import { emptyState, requestOf, applyFix, edited, phase, resolved, stepMark, shortPath, choicesOf, agentOf } from "./startform.js";
+import { RepoFolder } from "./repofolder.js";
 import { startPicks, keptPicks, effortName } from "./picks.js";
 
 /** How long typing settles before the hub plans what the box holds. */
@@ -16,6 +17,7 @@ export class ChatStart {
   constructor() {
     this.s = emptyState("");
     this.plan = null;
+    this.repoFolder = new RepoFolder();
     this.checking = false;
     this.asked = 0;
     this.askedAt = 0;
@@ -45,8 +47,8 @@ export class ChatStart {
   }
 
   /** The request: a fix's `driven` (start it in a terminal) wins over the agent's own way. */
-  request() {
-    return { driven: this.driven(), ...requestOf(this.s) };
+  request(selected = null) {
+    return { driven: this.driven(), ...requestOf(this.s, { picker: true, selected }) };
   }
 
   /** Whether this start runs as a session the chat drives. */
@@ -97,6 +99,11 @@ export class ChatStart {
       }
       if (n !== this.asked || this.run) return;
       this.plan = plan;
+      if (plan.choices?.repoPicker === false && this.s.checkout !== null) {
+        this.s = edited(this.s, "checkout", null);
+        this.repoFolder.close();
+        return this.replan(cx);
+      }
       this.checking = false;
       this.catalogDue = plan.choices?.agents?.some((a) => a.picks?.loading) ? Date.now() + 500 : 0;
       // Planned before its agent was known: planned again the way that agent runs.
@@ -116,7 +123,12 @@ export class ChatStart {
     if (!c.startsWith("chatstart:")) return;
     const [what, ...rest] = c.slice("chatstart:".length).split(":");
     const value = rest.join(":");
-    if (what === "repo") this.s = edited(this.s, "repo", value);
+    if (what === "browse" && this.plan?.choices?.repoPicker) {
+      this.waiting = null;
+      return this.repoFolder.open(cx);
+    }
+    if (what === "clear" && this.plan?.choices?.repoPicker) this.s = edited(this.s, "checkout", "");
+    else if (what === "repo") this.s = edited(this.s, "repo", value);
     else if (what === "here") this.s = edited(this.s, "here", value === "here");
     else if (what === "agent") {
       // Another agent runs its own way: a "start it in a terminal" picked for the last one goes.
@@ -144,7 +156,7 @@ export class ChatStart {
   /** Whether ⏎ would start: a plan of what the box holds now, with nothing blocking it. */
   ready() {
     const at = this.at();
-    return at === "ready" || at === "focus";
+    return !this.repoFolder.active && (at === "ready" || at === "focus");
   }
 
   /**
@@ -153,6 +165,7 @@ export class ChatStart {
    * until its agent has a conversation to draw.
    */
   start(cx, done, text = null) {
+    if (this.repoFolder.active) return false;
     // ⏎ says the typing is over: what the box holds is planned at once.
     if (text !== null && text !== this.s.source && !this.run) {
       this.s = edited(this.s, "source", text);
@@ -160,7 +173,7 @@ export class ChatStart {
     }
     if (this.checking) return (this.waiting = done), false;
     if (!this.ready()) return false;
-    const request = this.request();
+    const request = this.request(this.plan?.selectedCheckout);
     this.run = { id: request.id, label: this.plan.label, state: "running", steps: (this.plan.steps ?? []).map((s) => ({ ...s, state: "todo" })) };
     this.error = null;
     this.followed = false;
@@ -231,7 +244,7 @@ export class ChatStart {
     cx.spawn(async (cx) => {
       const act = (action, args) => hub.act("start", action, args, cx).catch((e) => ({ error: String(e?.message ?? e) }));
       let r = await act("retry", [id]);
-      if (r?.error && /no such start/.test(r.error)) r = await act("work", [this.request()]);
+      if (r?.error && /no such start/.test(r.error)) r = await act("work", [this.request(this.plan?.selectedCheckout)]);
       if (this.run?.id !== id) return;
       // Followed once the hub has it running again: its view then shows the retried run, never the failure before it.
       this.follow(cx, id);
@@ -257,6 +270,7 @@ export class ChatStart {
   }
 
   close() {
+    this.repoFolder.close();
     this.sub?.stop();
   }
 
@@ -272,7 +286,21 @@ export class ChatStart {
     const here = this.s.here;
     const agent = this.agent();
     const out = [];
-    if ((c.repos ?? []).length) {
+    if (c.repoPicker) {
+      const folder = shortPath(this.s.checkout || p.main || "", this.home);
+      out.push(picker("chat-start-where", {
+        label: `${folder || "Choose a repo folder"} · ${here ? "its checkout" : "new worktree"}`,
+        icon: "folder",
+        tooltip: folder || "Choose a top-level Git checkout",
+        items: [
+          { label: "Browse for a repo folder…", icon: "folder", command: "chatstart:browse" },
+          ...(this.s.checkout || p.selectedCheckout ? [{ label: "Clear folder choice", command: "chatstart:clear" }] : []),
+          "separator",
+          { label: "In a new worktree", icon: here ? null : "check", command: "chatstart:here:new" },
+          { label: "In the repo's checkout", icon: here ? "check" : null, command: "chatstart:here:here" },
+        ],
+      }));
+    } else if ((c.repos ?? []).length) {
       out.push(
         picker("chat-start-where", {
           label: `${repo || "Pick a repo"} · ${here ? "its checkout" : "new worktree"}`,
@@ -320,6 +348,15 @@ export class ChatStart {
 
   /** In place of the conversation: what ⏎ will do with what the box holds, or how the start goes, then `below`. */
   body(k, { width, gutter, below = null }) {
+    if (this.repoFolder.active) {
+      const cancel = (cx) => (this.repoFolder.close(), cx.notify());
+      return v_flex().flex_1().min_h(0).items_center().justify_center()
+        .child(v_flex().w_full().max_w(width).px(gutter).child(this.repoFolder.render(k, (path, cx) => {
+          cancel(cx);
+          this.s = edited(this.s, "checkout", path);
+          this.replan(cx);
+        }, cancel)));
+    }
     return v_flex()
       .flex_1()
       .min_h(0)

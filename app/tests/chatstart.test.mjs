@@ -5,16 +5,16 @@ import { test } from "node:test";
 
 // The chat's start form with its natives stubbed: the hub plans from `planFor`, records its acts, and lets a test push
 // the `start` view's run.
-async function starter(planFor, actFor = () => ({ note: "started" })) {
+async function starter(planFor, actFor = () => ({ note: "started" }), browseFor = () => ({})) {
   const hub = { asked: [], acts: [], pushes: [] };
   const cx = { spawn: (f) => f(cx), timer: { after: (_ms, fn) => setTimeout(() => fn(cx), 1) }, notify() {} };
   const stub = () => new Proxy(function () {}, { get: () => stub(), apply: () => stub() });
   const imports = {
     "gpui-kit": { div: stub() },
-    "gpui-base": { h_flex: stub(), v_flex: stub() },
+    "gpui-base": { h_flex: stub(), v_flex: stub(), InputState: stub() },
     "./hub.js": {
       install: async () => ({ home: "/home/me" }),
-      fetchDetails: async (_n, { request }) => (hub.asked.push(request), planFor(request)),
+      fetchDetails: async (_n, { request, browse }) => browse ? browseFor(browse) : (hub.asked.push(request), planFor(request)),
       act: async (...a) => (hub.acts.push(a.slice(0, 3)), actFor(...a)),
       subscribe: (_cx, opts, onMessage) => {
         const s = { opts, stopped: false, push: (run) => s.stopped || onMessage({ view: "start", value: { run } }, cx) };
@@ -22,7 +22,7 @@ async function starter(planFor, actFor = () => ({ note: "started" })) {
         return { stop: () => (s.stopped = true) };
       },
     },
-    "./ui.js": Object.fromEntries(["TEXT", "RADIUS", "Icon", "Spinner", "Button", "HubDown"].map((k) => [k, stub()])),
+    "./ui.js": Object.fromEntries(["TEXT", "RADIUS", "Icon", "Spinner", "Button", "HubDown", "TextField"].map((k) => [k, stub()])),
   };
   const context = createContext({ console, setTimeout, Promise, Date, JSON, Math, String, Number, Boolean, Object, Array, RegExp, Error, Set, Map });
   const mods = new URL("../mods/cockpit/", import.meta.url);
@@ -32,7 +32,7 @@ async function starter(planFor, actFor = () => ({ note: "started" })) {
     const m = new SourceTextModule(await readFile(new URL(file, mods), "utf8"), { context, identifier: file });
     loaded.set(file, m);
     await m.link(async (name) =>
-      name === "./startform.js" || name === "./picks.js"
+      name === "./repofolder.js" || name === "./startform.js" || name === "./picks.js"
         ? load(name.slice(2))
         : new SyntheticModule(Object.keys(imports[name]), function () {
             for (const [k, v] of Object.entries(imports[name])) this.setExport(k, v);
@@ -222,4 +222,20 @@ test("a failed start that made nothing has nothing to remove", async () => {
   start.cancel(cx, true);
   await settle();
   assert.ok(!hub.acts.some((a) => a[1] === "cancel"));
+});
+
+test("chat exposes the chooser even when it has no scanned repos", async () => {
+  const { start, cx, hub } = await starter(
+    (r) => ({ ...plan(r), choices: { ...plan(r).choices, repos: [], repoPicker: true } }),
+    undefined,
+    () => ({ path: "/acme/repos", folders: [], checkout: false }),
+  );
+  await typed(start, cx, "Check quotas");
+  const where = start.chips(picker)[0];
+  assert.match(where.label, /Choose a repo folder/);
+  start.command(where.items[0].command, cx);
+  await settle();
+  assert.equal(start.repoFolder.value.path, "/acme/repos");
+  assert.equal(start.start(cx, () => {}), false);
+  assert.equal(hub.acts.length, 0);
 });

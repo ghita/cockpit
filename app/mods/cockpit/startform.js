@@ -3,14 +3,16 @@
 
 /** A new form's state; `source` is a ticket's key, a PR's URL, a prompt or nothing, `id` a run it shows. */
 export function emptyState(source = "", id = `g${Date.now()}`) {
-  return { id, source: String(source ?? ""), repo: null, agent: null, mode: null, account: null, here: false, base: "", branch: "", model: "", effort: "", fast: "", extra: {} };
+  return { id, source: String(source ?? ""), repo: null, checkout: null, agent: null, mode: null, account: null, here: false, base: "", branch: "", model: "", effort: "", fast: "", extra: {} };
 }
 
 /** The request as the hub's `start_work` fetch and `start work` act take it; fast mode is left out unless picked. */
-export function requestOf(s) {
+export function requestOf(s, { picker = false, selected = null } = {}) {
+  const checkout = s.checkout ?? selected;
   const fast = { on: true, off: false }[s.fast ?? ""];
   return {
     id: s.id, text: s.source.trim(), worktree: s.here ? "here" : "new", base: s.base.trim(), branch: s.branch.trim(), model: s.model.trim(),
+    ...(picker ? { repoPicker: true, ...(checkout === null ? {} : { checkout }) } : {}),
     effort: s.effort ?? "", ...(fast === undefined ? {} : { fast }), repo: s.repo ?? "", agent: s.agent ?? "", mode: s.mode ?? "", account: s.account ?? "", ...s.extra,
   };
 }
@@ -22,6 +24,10 @@ export function applyFix(s, set = {}) {
   for (const [k, v] of Object.entries(set)) {
     if (k === "branch") next.branch = String(v ?? "");
     else if (k === "repo") next.repo = v;
+    else if (k === "checkout") {
+      next.checkout = v;
+      next.extra = {};
+    }
     else if (k === "worktree") next.here = v === "here";
     else if (k === "account") next.account = v || null;
     else next.extra[k] = v;
@@ -32,8 +38,9 @@ export function applyFix(s, set = {}) {
 /** The state with a field changed; a new source or repo drops the fixes picked for the last plan, another agent its picks. */
 export function edited(s, field, value) {
   const next = { ...s, [field]: value };
-  if (field === "source" || field === "repo") next.extra = {};
+  if (field === "source" || field === "repo" || field === "checkout") next.extra = {};
   if (field === "agent" && value !== s.agent) Object.assign(next, { model: "", effort: "", fast: "" });
+  if (field === "repo") next.checkout = null;
   if (field === "here") delete (next.extra = { ...next.extra }).dirty;
   return next;
 }

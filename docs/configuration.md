@@ -15,6 +15,7 @@ tools are not mapped.
 | Key | Default | What it does |
 | --- | --- | --- |
 | `reposDir` | `~` | The folder holding your git checkouts. A checkout right inside another one counts too, as a repo of its own, unless two at the same depth share a name. |
+| `start.pickRepoFolder` | `false` | In graphical Start work, choose a top-level Git checkout with a folder browser instead of using the scanned repo list. The browser opens at `reposDir` (or your home folder if it is missing) and can navigate elsewhere. A successful start remembers the checkout path separately from the scanned list. Terminal Start work is unchanged. |
 | `worktrees` | `false` | The inbox starts work on a branch checked out nowhere in a new herdr worktree. |
 | `start.branch` | `{prefix}/{key}-{slug}` | The branch Start work makes for a ticket or a prompt: `{key}` is the ticket's key, `{slug}` a few words of its title or the prompt, and an empty part drops out. A branch name the tracker gives wins over it. |
 | `start.prefix` | `""` | What `{prefix}` stands for, such as `me`. |
