@@ -248,6 +248,13 @@ pub const ALL: &[Setting] = &[
     ),
     text("reposDir", "Start work", "Folder of your checkouts", "The folder that holds your git checkouts.", "~", Check::Folder, None),
     toggle(
+        "start.pickRepoFolder",
+        "Start work",
+        "Choose a repo folder instead of scanning",
+        "In graphical Start work, browse for a Git checkout instead of picking from the checkout list.",
+        false,
+    ),
+    toggle(
         "worktrees",
         "Start work",
         "Start inbox work in a worktree",

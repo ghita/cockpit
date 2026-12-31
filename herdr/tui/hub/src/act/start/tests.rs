@@ -781,7 +781,7 @@ fn the_choices_say_which_agents_cockpit_drives_itself() {
     let desk = Fake::default();
     let mut w = world(&f, f.cfg(json!({})), &desk);
     w.agents[1].stream = None;
-    let agents = choices(&w)["agents"].clone();
+    let agents = choices(&w, &Plan::default())["agents"].clone();
     let drives: Vec<(String, bool)> = agents.as_array().unwrap().iter().map(|a| (a["id"].as_str().unwrap().to_string(), a["drives"] == true)).collect();
     assert_eq!(drives, vec![("stub".to_string(), true), ("moded".to_string(), false)]);
 }
@@ -814,7 +814,8 @@ fn an_agent_on_several_accounts_starts_on_the_one_picked_else_the_default() {
     w.accounts = vec![account("/home/me/.claude", "Personal", true), account("/home/me/.claude-work", "Work", false)];
     w.agents[0].account_env = Some("CLAUDE_CONFIG_DIR".into());
     w.agents[1].account_env = None;
-    let names: Vec<Value> = choices(&w)["agents"].as_array().unwrap().iter().map(|a| json!(a["accounts"].as_array().unwrap().len())).collect();
+    let names: Vec<Value> =
+        choices(&w, &Plan::default())["agents"].as_array().unwrap().iter().map(|a| json!(a["accounts"].as_array().unwrap().len())).collect();
     assert_eq!(names, [json!(2), json!(0)], "only an agent with an account variable offers the accounts");
 
     let default = plan_in(&w, &request(json!({"text": "Tidy the logs", "repo": "api"})));
@@ -836,4 +837,96 @@ fn an_agent_on_several_accounts_starts_on_the_one_picked_else_the_default() {
     assert!(!script_for(&other, Path::new("/m"), Path::new("/p")).contains("export"));
     w.accounts.truncate(1);
     assert!(plan_in(&w, &request(json!({"text": "Tidy the logs", "repo": "api"}))).account.is_empty(), "one account, nothing to pick");
+}
+
+#[test]
+fn folder_picker_browses_one_level_and_accepts_only_main_git_roots() {
+    let f = Fixture::new();
+    let mut cfg = f.cfg(json!({"pickRepoFolder": true}));
+    let home = f.root().join("home");
+    let group = home.join("group");
+    let outside = group.join("web");
+    std::fs::create_dir(&group).unwrap();
+    sh(f.root(), &["git", "clone", "-q", "remote.git", "home/group/web"]);
+    let child = outside.join("src");
+    std::fs::create_dir(&child).unwrap();
+    sh(&outside, &["git", "worktree", "add", "-q", "../linked", "-b", "quota"]);
+    let first = browse(&cfg, &home, &json!({})).unwrap();
+    assert_eq!(first["path"], json!(f.root().join("repos")));
+    assert_eq!(Path::new(first["folders"][0]["path"].as_str().unwrap()), f.api());
+    assert_eq!(first["checkout"], false);
+    let valid = browse(&cfg, &home, &json!({"path": outside})).unwrap();
+    assert_eq!(valid["parent"], json!(group));
+    assert_eq!(valid["checkout"], true);
+    assert_eq!(list(&valid["folders"]).len(), 1);
+    assert_eq!(valid["folders"][0]["name"], "src");
+    assert_eq!(Path::new(valid["folders"][0]["path"].as_str().unwrap()), child);
+    for path in [child, group.join("linked"), f.root().join("remote.git")] {
+        assert_eq!(browse(&cfg, &home, &json!({"path": path})).unwrap()["checkout"], false, "{path:?}");
+    }
+    assert!(browse(&cfg, &home, &json!({"path": "relative"})).is_err());
+    cfg.0["reposDir"] = json!(home.join("missing"));
+    let fallback = browse(&cfg, &home, &json!({})).unwrap();
+    assert_eq!(fallback["path"], json!(home));
+    assert!(fallback["notice"].is_string());
+    assert!(browse(&f.cfg(json!({})), &home, &json!({})).is_err());
+}
+
+#[test]
+fn folder_starts_use_exact_paths_and_keep_separate_defaults() {
+    let f = Fixture::new();
+    let desk = Fake::default();
+    let w = world(&f, f.cfg(json!({"pickRepoFolder": true})), &desk);
+    sh(f.root(), &["git", "clone", "-q", "remote.git", "home/api"]);
+    let outside = w.home.join("api");
+    let asked = json!({"text": "Check quotas", "repoPicker": true, "worktree": "here"});
+    let unselected = plan_in(&w, &request(asked.clone()));
+    assert_eq!(blocker_steps(&unselected), ["repo"], "there is no automatic pick even with one scanned repo");
+    assert_eq!(choices(&w, &unselected)["repos"], json!([]));
+    let legacy = plan_in(&w, &request(json!({"text": "Check quotas", "worktree": "here"})));
+    assert_eq!(legacy.main, f.api());
+    remember(&w.cache, &legacy);
+    let mut picked = asked.clone();
+    picked["checkout"] = json!(outside);
+    let plan = plan_in(&w, &request(picked.clone()));
+    assert!(plan.ok(), "{:?}", plan.blockers);
+    assert_eq!(plan.main, outside);
+    assert_eq!(plan.repo, legacy.repo, "different paths, the same display name");
+    assert_eq!(plan_in(&w, &request(asked.clone())).main, PathBuf::new(), "planning does not save a choice");
+    picked["id"] = json!("t-picker-here");
+    run_in(&w, &picked).expect("starts in the selected checkout");
+    assert_eq!(desk.opened.borrow()[0].0, outside.to_str().unwrap());
+    let last = files::load(&w.cache.join("start.json")).unwrap();
+    assert_eq!(last["repo"], "api");
+    assert_eq!(last["checkout"], json!(outside));
+    assert_eq!(plan_in(&w, &request(asked.clone())).main, outside);
+    std::fs::rename(&outside, w.home.join("moved")).unwrap();
+    assert_eq!(blocker_steps(&plan_in(&w, &request(asked))), ["repo"], "an old path leaves the picker unselected");
+}
+
+#[test]
+fn a_folder_choice_overrides_ticket_inference_but_must_match_an_explicit_pr() {
+    let f = Fixture::new();
+    let desk = Fake::default();
+    let w = world(&f, f.cfg(json!({"pickRepoFolder": true})), &desk);
+    let outside = w.home.join("api");
+    sh(f.root(), &["git", "clone", "-q", "remote.git", "home/api"]);
+    sh(&outside, &["git", "remote", "set-url", "origin", "https://example.com/acme/api.git"]);
+    let pr = "https://github.com/acme/api/pull/2198";
+    let inferred = plan_in(&w, &request(json!({"text": "ENG-412", "repoPicker": true})));
+    assert_eq!(inferred.main, f.api());
+    assert_eq!(inferred.branch_from, "pr");
+    let selected = plan_in(&w, &request(json!({"text": "ENG-412", "repoPicker": true, "checkout": outside})));
+    assert_eq!(selected.main, outside);
+    assert_eq!(selected.branch_from, "template");
+    let mismatch = plan_in(&w, &request(json!({"text": pr, "repoPicker": true, "checkout": outside})));
+    assert_eq!(blocker_steps(&mismatch), ["repo"]);
+    assert_eq!(mismatch.blockers[0].fixes[0].1, json!({"checkout": ""}));
+    let cleared = plan_in(&w, &request(json!({"text": pr, "repoPicker": true, "checkout": ""})));
+    assert_eq!(cleared.main, f.api());
+    sh(&outside, &["git", "remote", "add", "upstream", "git@github.com:acme/api.git"]);
+    let found = plan_in(&w, &request(json!({"text": pr, "repoPicker": true, "checkout": outside})));
+    assert!(found.ok(), "{:?}", found.blockers);
+    assert_eq!(found.remote, "upstream");
+    assert_eq!(found.main, outside);
 }

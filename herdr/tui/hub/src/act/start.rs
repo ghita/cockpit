@@ -39,6 +39,9 @@ pub struct Request {
     pub source: String,
     pub text: String,
     pub repo: String,
+    pub repo_picker: bool,
+    /// A chosen checkout, or an empty string to leave the remembered checkout unselected.
+    pub checkout: Option<String>,
     pub base: String,
     /// Works in the repo's own checkout instead of a new worktree.
     pub here: bool,
@@ -83,6 +86,8 @@ impl Request {
             source: s("source"),
             text: s("text"),
             repo: s("repo"),
+            repo_picker: v["repoPicker"] == true,
+            checkout: v["checkout"].as_str().map(str::to_string),
             base: s("base"),
             here: v["worktree"] == "here",
             branch: s("branch"),
@@ -444,6 +449,27 @@ fn tip(main: &Path, name: &str) -> String {
     git(main, &["rev-parse", "--verify", "-q", name]).stdout.trim().to_string()
 }
 
+/// The remote that names the PR's host and repository.
+fn pr_remote(main: &Path, pr: &Value) -> Option<String> {
+    fn site(url: &str) -> Option<(&str, &str)> {
+        if let Some((_, rest)) = url.split_once("://") {
+            return rest.split_once('/').map(|(host, path)| (host.rsplit('@').next().unwrap_or(host), path));
+        }
+        let (host, path) = url.split_once(':')?;
+        Some((host.rsplit('@').next()?, path))
+    }
+    let (host, _) = site(pr["url"].as_str()?)?;
+    let repo = format!("{}/{}", pr["owner"].as_str()?, short(pr["repo"].as_str()?));
+    git(main, &["remote"]).stdout.lines().find_map(|name| {
+        let url = git(main, &["remote", "get-url", name]);
+        let (remote_host, path) = site(url.stdout.trim())?;
+        let remote_host = remote_host.trim_end_matches(":443");
+        let same_host =
+            host.eq_ignore_ascii_case(remote_host) || (host.eq_ignore_ascii_case("github.com") && remote_host.eq_ignore_ascii_case("ssh.github.com"));
+        (same_host && path.trim_end_matches('/').trim_end_matches(".git").eq_ignore_ascii_case(&repo)).then(|| name.to_string())
+    })
+}
+
 /// The remote to fetch from: the one whose URL names `owner/name` on GitHub when given, else origin, else the only one.
 fn remote_of(main: &Path, owner_repo: Option<(&str, &str)>) -> Option<String> {
     let names: Vec<String> = git(main, &["remote"]).stdout.lines().map(str::to_string).filter(|n| !n.is_empty()).collect();
@@ -507,6 +533,53 @@ fn checkouts(cfg: &Config) -> BTreeMap<String, PathBuf> {
 }
 
 /// Whether a folder is the checkout `main` or one of its worktrees.
+fn repo_picker(cfg: &Config) -> bool {
+    cfg.0["start"]["pickRepoFolder"] == true
+}
+
+/// The selected folder itself must be a main, non-bare Git checkout.
+fn is_checkout(dir: &Path) -> bool {
+    if !dir.is_absolute() || !dir.join(".git").is_dir() {
+        return false;
+    }
+    let top = git(dir, &["rev-parse", "--show-toplevel"]);
+    top.ok() && std::fs::canonicalize(top.stdout.trim_end_matches(['\r', '\n'])).is_ok_and(|top| std::fs::canonicalize(dir).is_ok_and(|dir| dir == top))
+}
+
+/// The immediate folders and parent of a place the Start Work picker visits.
+fn browse(cfg: &Config, home: &Path, args: &Value) -> Res<Value> {
+    if !repo_picker(cfg) {
+        return Err("the Start work folder chooser is not enabled".into());
+    }
+    let repos = cfg.repos();
+    let root = Path::new(&repos);
+    let fallback = args["path"].is_null() && (!root.is_absolute() || !root.is_dir());
+    let dir = match args["path"].as_str() {
+        Some(path) => Path::new(path),
+        None if fallback => home,
+        None => root,
+    };
+    if !dir.is_absolute() {
+        return Err("enter an absolute folder path".into());
+    }
+    let path = dir.to_str().ok_or("this folder's path is not valid text")?;
+    let children = std::fs::read_dir(dir).map_err(|e| format!("could not open {path}: {e}"))?;
+    let mut folders: Vec<_> = children
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let path = e.path();
+            (name != ".git" && path.is_dir()).then_some((name, path))
+        })
+        .collect();
+    folders.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(json!({
+        "path": path, "parent": dir.parent().filter(|p| p.is_absolute()), "checkout": is_checkout(dir),
+        "folders": folders.into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect::<Vec<_>>(),
+        "notice": fallback.then_some("The configured repos folder is unavailable. Showing your home folder instead."),
+    }))
+}
+
 fn same_repo(folder: &str, main: &Path) -> bool {
     if folder.is_empty() {
         return true;
@@ -536,6 +609,8 @@ pub(crate) struct Plan {
     pub keep_defaults: bool,
     pub repo: String,
     pub main: PathBuf,
+    pub folder_picker: bool,
+    pub selected_checkout: Option<PathBuf>,
     pub remote: String,
     pub base: String,
     pub here: bool,
@@ -611,7 +686,7 @@ impl Plan {
         let pairs = |list: &[(String, Value)]| list.iter().map(|(l, set)| json!({"label": l, "set": set})).collect::<Vec<_>>();
         json!({
             "ok": self.ok(), "kind": self.kind, "title": self.title, "label": self.label, "place": self.place,
-            "repo": self.repo, "main": self.main, "remote": self.remote, "base": self.base, "worktree": if self.here { "here" } else { "new" },
+            "repo": self.repo, "main": self.main, "selectedCheckout": self.selected_checkout, "remote": self.remote, "base": self.base, "worktree": if self.here { "here" } else { "new" },
             "branch": self.branch, "branchFrom": self.branch_from, "newBranch": self.new_branch, "path": self.path,
             "setup": self.setup.as_ref().map(|(c, h)| json!({"command": c, "hash": h})),
             "agent": agent.map(|a| a.id.clone()), "agentName": agent.map(|a| a.name.clone()), "model": self.model, "effort": self.effort, "fast": self.fast, "mode": self.mode,
@@ -638,13 +713,13 @@ fn modes_of(agent: &Agent) -> Vec<Value> {
 /// The choices a form offers: the repos, the installed agents (the default first) with the modes each takes and what a
 /// person picks for it beside the prompt (`picks`, its catalog's models once read), with what it would pick itself, and
 /// the accounts it can run on when this machine has several (`accounts`, the default first).
-fn choices(world: &World) -> Value {
+fn choices(world: &World, plan: &Plan) -> Value {
     let mut agents: Vec<&Agent> = world.agents.iter().filter(|a| a.installed() || a.id == world.default_agent).collect();
     let accounts: Vec<Value> = if world.accounts.len() > 1 { world.accounts.iter().map(accounts::Account::json).collect() } else { Vec::new() };
     agents.sort_by_key(|a| a.id != world.default_agent);
     let last = files::load(&world.cache.join("start.json")).unwrap_or(Value::Null);
     json!({
-        "repos": checkouts(&world.cfg).into_keys().collect::<Vec<_>>(),
+        "repos": plan.repos, "repoPicker": plan.folder_picker,
         // `drives`: cockpit can run it as a session of its own (a form starts it so), else it runs in a terminal.
         "agents": agents
             .iter()
@@ -670,7 +745,9 @@ fn label_for(world: &World, label: &str, main: &Path, repo: &str) -> (String, Op
 
 /// What a start would do for this request and what blocks it, changing nothing.
 pub(crate) fn plan_in(world: &World, req: &Request) -> Plan {
+    let folder_picker = req.repo_picker && repo_picker(&world.cfg);
     let mut p = Plan {
+        folder_picker,
         model: req.model.clone(),
         effort: req.effort.clone(),
         fast: req.fast,
@@ -680,7 +757,7 @@ pub(crate) fn plan_in(world: &World, req: &Request) -> Plan {
         keep_defaults: req.keep_defaults,
         ..Plan::default()
     };
-    let mut mains = checkouts(&world.cfg);
+    let mut mains = if folder_picker { BTreeMap::new() } else { checkouts(&world.cfg) };
     p.repos = mains.keys().cloned().collect();
     let (mut target, extra) = resolve(req, &world.inbox, &world.cfg);
     let tracker_name = world.cfg.0["tickets"]["name"].as_str().unwrap_or("Linear").to_string();
@@ -697,8 +774,21 @@ pub(crate) fn plan_in(world: &World, req: &Request) -> Plan {
     }
     let text = if matches!(target, Target::Prompt) { req.text.clone() } else { extra.clone() };
     let last = files::load(&world.cache.join("start.json")).unwrap_or(Value::Null);
-    let mut repo = req.repo.clone();
+    let mut repo = if folder_picker { String::new() } else { req.repo.clone() };
+    let chosen = req.checkout.as_deref().filter(|path| !path.is_empty()).map(Path::new).filter(|_| folder_picker);
+    if req.repo_picker && !folder_picker && req.checkout.as_ref().is_some_and(|p| !p.is_empty()) {
+        p.block("repo", "Folder selection is off. Choose a repo from the list instead.", vec![]);
+        return p;
+    }
+    if let Some(dir) = chosen
+        && !is_checkout(dir)
+    {
+        p.agent = agent_checks(world, req, &mut p);
+        p.block("repo", "Choose the top-level folder of a Git checkout", vec![("Clear folder choice", json!({"checkout": ""}))]);
+        return p;
+    }
     let mut fixed_branch: Option<(String, &'static str)> = None;
+    let mut selected_remote = None;
     let mut ask = String::new();
     if !matches!(target, Target::Prompt) {
         p.options.push(("Use as a prompt".into(), json!({"source": "prompt"})));
@@ -763,7 +853,13 @@ pub(crate) fn plan_in(world: &World, req: &Request) -> Plan {
             let mine = list(&world.inbox["mine"]).iter().find(|pr| pr["branch"].as_str().is_some_and(|b| land::names_ticket(b, &id)));
             if let Some(pr) = mine {
                 let pr_repo = short(pr["repo"].as_str().unwrap_or_default());
-                if repo.is_empty() || repo == pr_repo {
+                let matches = if let Some(dir) = chosen {
+                    selected_remote = pr_url(pr["url"].as_str().unwrap_or_default()).and_then(|pr| pr_remote(dir, &pr));
+                    selected_remote.is_some()
+                } else {
+                    repo.is_empty() || repo == pr_repo
+                };
+                if matches {
                     repo = pr_repo;
                     fixed_branch = Some((text_of(&pr["branch"]), "pr"));
                     p.notes.push(format!("{id} has a PR already: {}", text_of(&pr["url"])));
@@ -788,7 +884,11 @@ pub(crate) fn plan_in(world: &World, req: &Request) -> Plan {
                 match (world.github)(&json!({"url": pr["url"]})) {
                     Ok(d) => {
                         let found = &d["pr"];
-                        repo = short(d["repo"]["nameWithOwner"].as_str().unwrap_or(&repo));
+                        if let Some((owner, name)) = d["repo"]["nameWithOwner"].as_str().and_then(|r| r.split_once('/')) {
+                            repo = name.to_string();
+                            pr["owner"] = json!(owner);
+                            pr["repo"] = json!(name);
+                        }
                         pr["title"] = found["title"].clone();
                         pr["branch"] = found["headRefName"].clone();
                         pr["base"] = found["baseRefName"].clone();
@@ -818,29 +918,75 @@ pub(crate) fn plan_in(world: &World, req: &Request) -> Plan {
             p.ticket = Some(pr);
         }
     }
-    if repo.is_empty() && req.last_repo {
+    if !folder_picker && repo.is_empty() && req.last_repo {
         let only = (p.repos.len() == 1).then(|| p.repos[0].as_str());
         repo = last["repo"].as_str().filter(|r| p.repos.iter().any(|x| x == r)).or(only).unwrap_or_default().to_string();
     }
     p.agent = agent_checks(world, req, &mut p);
-    if repo.is_empty() {
-        let repos = p.repos.clone();
-        let why = if req.last_repo { "Pick the repo it works in" } else { "Pick the repo it works in: start it from the Start work form" };
-        p.block("repo", why, repos.iter().take(6).map(|r| (r.as_str(), json!({"repo": r}))).collect());
-        return p;
-    }
-    let Some(main) = mains.remove(&repo) else {
-        p.block("repo", format!("No checkout of {repo} in {}: clone it there first", world.cfg.repos()), vec![]);
-        p.repo = repo;
-        return p;
+    let selected = if folder_picker {
+        chosen.map(Path::to_path_buf).or_else(|| {
+            (repo.is_empty() && req.last_repo && req.checkout.is_none())
+                .then(|| last["checkout"].as_str().map(PathBuf::from).filter(|dir| is_checkout(dir)))
+                .flatten()
+        })
+    } else {
+        None
+    };
+    let main = if let Some(dir) = &selected {
+        repo = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        dir.clone()
+    } else {
+        if repo.is_empty() {
+            let repos = p.repos.clone();
+            let why = if folder_picker {
+                "Choose a Git checkout folder"
+            } else if req.last_repo {
+                "Pick the repo it works in"
+            } else {
+                "Pick the repo it works in: start it from the Start work form"
+            };
+            p.block("repo", why, repos.iter().take(6).map(|r| (r.as_str(), json!({"repo": r}))).collect());
+            return p;
+        }
+        // Only a source that identifies its own repo needs discovery in folder mode.
+        if folder_picker {
+            mains = checkouts(&world.cfg);
+        }
+        let Some(main) = mains.remove(&repo) else {
+            let why = if folder_picker {
+                format!("No checkout of {repo} found in {}: choose its folder", world.cfg.repos())
+            } else {
+                format!("No checkout of {repo} in {}: clone it there first", world.cfg.repos())
+            };
+            p.block("repo", why, vec![]);
+            p.repo = repo;
+            return p;
+        };
+        main
     };
     p.repo = repo.clone();
+    p.selected_checkout = selected;
     p.main = main.clone();
+    if let (Some(_), Target::Pr(pr)) = (chosen, &target) {
+        let found = pr_remote(&main, p.ticket.as_ref().unwrap_or(pr));
+        if found.is_none() {
+            p.block(
+                "repo",
+                format!(
+                    "The selected folder has no remote for {}. Choose a matching checkout or clear the folder choice.",
+                    pr["url"].as_str().unwrap_or("this PR")
+                ),
+                vec![("Clear folder choice", json!({"checkout": ""}))],
+            );
+            return p;
+        }
+        selected_remote = found;
+    }
     let owner_repo = match &target {
         Target::Pr(pr) => pr["owner"].as_str().zip(pr["repo"].as_str()).map(|(o, r)| (o.to_string(), short(r))),
         _ => None,
     };
-    let Some(remote) = remote_of(&main, owner_repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str()))) else {
+    let Some(remote) = selected_remote.or_else(|| remote_of(&main, owner_repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str())))) else {
         p.block("fetch", format!("{repo} has no remote to fetch from"), vec![]);
         return p;
     };
@@ -1239,6 +1385,8 @@ struct Run {
     cancel: bool,
     at: i64,
     cache: PathBuf,
+    /// The folder picker defaults to keep once terminal setup succeeds.
+    picker_defaults: Option<Value>,
     /// The tracker's issue, moved once setup succeeds.
     issue: Option<Map<String, Value>>,
     take: Option<Take>,
@@ -1256,7 +1404,7 @@ impl Run {
         let error = self.error.as_ref().map(|(step, text)| json!({"step": step, "text": text}));
         let made = &self.made;
         json!({
-            "id": self.id, "label": self.label, "title": self.title, "state": self.state, "at": self.at, "request": self.request,
+            "id": self.id, "label": self.label, "title": self.title, "state": self.state, "at": self.at, "request": self.request, "pickerDefaults": self.picker_defaults,
             "steps": self.steps.iter().map(|(id, t, s, n)| json!({"id": id, "text": t, "state": s, "note": n})).collect::<Vec<_>>(),
             "error": error, "retry": self.state == "failed",
             "cancel": (self.state == "failed" && (made.worktree.is_some() || made.space.is_some())) || self.state == "running",
@@ -1310,6 +1458,7 @@ impl Run {
             cancel: false,
             at: v["at"].as_i64().unwrap_or(0),
             cache: cache.to_path_buf(),
+            picker_defaults: v["pickerDefaults"].is_object().then(|| v["pickerDefaults"].clone()),
             issue: None,
             take: None,
         };
@@ -1551,6 +1700,7 @@ fn begin(world: &World, id: &str, plan: &Plan, request: &Value) -> Res {
             cancel: false,
             at: now_ms(),
             cache: world.cache.clone(),
+            picker_defaults: (plan.folder_picker && plan.setup.is_some()).then(|| defaults_of(plan)).flatten(),
             issue: plan.issue.as_ref().and_then(Value::as_object).cloned(),
             take: Some(world.take),
         });
@@ -1708,7 +1858,9 @@ pub(crate) fn run_in(world: &World, request: &Value) -> Res<String> {
     if !world.desk.type_line(&pane, &line) {
         return fail(world, &id, step, "the terminal took no line".into());
     }
-    remember(&world.cache, &plan);
+    if !plan.folder_picker || plan.setup.is_none() {
+        remember(&world.cache, &plan);
+    }
     let name = plan.agent.as_ref().map(|a| a.name.clone()).unwrap_or_default();
     let queued = queue_first_prompt(&plan, &pane);
     if plan.setup.is_some() {
@@ -1819,6 +1971,10 @@ fn setup_ended(id: &str, code: &str) {
         }
     });
     if ok {
+        let defaults = runs().iter().find(|r| r.id == id && r.state == "running").and_then(|r| Some((r.cache.clone(), r.picker_defaults.clone()?)));
+        if let Some((cache, defaults)) = defaults {
+            save_defaults(&cache, &defaults);
+        }
         ticket_step(id);
         update(id, |run| {
             run.state = "done";
@@ -1934,14 +2090,33 @@ fn approve(cache: &Path, main: &Path, h: &str) {
     let _ = files::write(&path, &approved);
 }
 
-/// The repo, agent and mode of the last start, which the next form picks first.
-fn remember(cache: &Path, plan: &Plan) {
+/// The defaults a completed start leaves for the next form.
+fn defaults_of(plan: &Plan) -> Option<Value> {
     if plan.keep_defaults {
-        return;
+        return None;
     }
+    let mut last = json!({"agent": plan.agent.as_ref().map(|a| a.id.clone()), "mode": plan.mode});
+    if plan.folder_picker {
+        last["checkout"] = json!(plan.main);
+    } else {
+        last["repo"] = json!(plan.repo);
+    }
+    Some(last)
+}
+
+fn remember(cache: &Path, plan: &Plan) {
+    if let Some(defaults) = defaults_of(plan) {
+        save_defaults(cache, &defaults);
+    }
+}
+
+/// The two forms' repo defaults are independent; both remember the last agent and mode.
+fn save_defaults(cache: &Path, defaults: &Value) {
     let _held = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    let last = json!({"repo": plan.repo, "agent": plan.agent.as_ref().map(|a| a.id.clone()), "mode": plan.mode});
-    let _ = files::write(&cache.join("start.json"), &last);
+    let path = cache.join("start.json");
+    let mut last = files::load(&path).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    last.extend(defaults.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
+    let _ = files::write(&path, &Value::Object(last));
 }
 
 /// Cancel: a run still in its steps stops after the current one; a run whose setup runs or failed has what it made
@@ -2040,10 +2215,14 @@ fn setup_again(world: &World, plan: &Plan, req: &Request) -> Res<Option<(String,
 
 /// `fetch start_work {request}`: the plan, with the choices a form offers.
 pub fn plan_json(args: &Value) -> Value {
+    if let Some(args) = args.get("browse") {
+        return browse(&config::load(), &files::home(), args).unwrap_or_else(|error| json!({"error": error}));
+    }
     real(|world| {
         let request = args.get("request").unwrap_or(args);
-        let mut out = plan_in(world, &Request::from(request)).json();
-        out["choices"] = choices(world);
+        let plan = plan_in(world, &Request::from(request));
+        let mut out = plan.json();
+        out["choices"] = choices(world, &plan);
         out
     })
 }

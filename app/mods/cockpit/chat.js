@@ -3483,7 +3483,7 @@ export default class Chat {
         ),
       )
       .when(!this.subagent && Boolean(row) && Boolean(this.taskStrip(k)), (e) => e.child(this.taskStrip(k)))
-      .child(this.subagent ? this.subagentNote(k) : this.composer(k, hints))
+      .when(row || live || !this.starter.repoFolder.active, (e) => e.child(this.subagent ? this.subagentNote(k) : this.composer(k, hints)))
       .when(Boolean(this.confirm), (e) => e.child(this.fullAccess(k, this.confirm)));
   }
 
